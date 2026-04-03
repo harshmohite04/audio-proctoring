@@ -65,10 +65,11 @@ def cleanup(audio_path: Path) -> None:
 
 @app.post("/api/baseline", response_model=BaselineResponse)
 async def upload_baseline(audio: UploadFile = File(...)):
+    original_filename = audio.filename or "baseline"
     audio_path = save_upload(audio)
     try:
-        embedding, duration = await asyncio.to_thread(
-            proctor.extract_baseline_embedding, str(audio_path)
+        profile, duration = await asyncio.to_thread(
+            proctor.extract_baseline_profile, str(audio_path)
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to process baseline audio: {e}")
@@ -76,12 +77,13 @@ async def upload_baseline(audio: UploadFile = File(...)):
         cleanup(audio_path)
 
     profile_id = str(uuid.uuid4())
-    storage.save_profile(profile_id, embedding)
+    storage.save_profile(profile_id, profile)
 
     return BaselineResponse(
         profile_id=profile_id,
         status="ok",
         duration_seconds=round(duration, 2),
+        filename=original_filename,
     )
 
 
@@ -97,10 +99,11 @@ async def analyze_session(
     - **mode=fast** (default): Windowed embedding comparison. ~5-10x faster on CPU.
     - **mode=full**: Full pyannote diarization. More accurate but slow on CPU.
     """
-    baseline_embedding = storage.get_profile(profile_id)
-    if baseline_embedding is None:
+    baseline_profile = storage.get_profile(profile_id)
+    if baseline_profile is None:
         raise HTTPException(status_code=404, detail="Baseline profile not found.")
 
+    original_filename = audio.filename or "session"
     audio_path = save_upload(audio)
 
     # Each session gets its own folder for speaker audio files
@@ -110,11 +113,11 @@ async def analyze_session(
     try:
         if mode == "fast":
             result = await asyncio.to_thread(
-                proctor.analyze_session_fast, str(audio_path), baseline_embedding, speaker_audio_dir
+                proctor.analyze_session_fast, str(audio_path), baseline_profile, speaker_audio_dir
             )
         else:
             result = await asyncio.to_thread(
-                proctor.analyze_session_full, str(audio_path), baseline_embedding, speaker_audio_dir
+                proctor.analyze_session_full, str(audio_path), baseline_profile, speaker_audio_dir
             )
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to analyze session: {e}")
@@ -123,6 +126,7 @@ async def analyze_session(
 
     # Override the session_id so it matches the folder we created
     result["session_id"] = session_id
+    result["filename"] = original_filename
 
     # Store speaker audio paths
     for label, path in result.pop("speaker_audio_paths", {}).items():

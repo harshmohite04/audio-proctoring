@@ -13,6 +13,7 @@ export default function SessionMonitoring() {
   const [status, setStatus] = useState('idle') // idle | analyzing | done | error
   const [error, setError] = useState(null)
   const [result, setResult] = useState(null)
+  const [sessionFilename, setSessionFilename] = useState(null)
   const fileInputRef = useRef(null)
 
   if (!profileId) {
@@ -31,6 +32,7 @@ export default function SessionMonitoring() {
   async function analyze(audioBlob) {
     setStatus('analyzing')
     setError(null)
+    setSessionFilename(audioBlob instanceof File ? audioBlob.name : 'recorded-session.webm')
     try {
       const data = await uploadSession(profileId, audioBlob)
       setResult(data)
@@ -51,6 +53,7 @@ export default function SessionMonitoring() {
     setResult(null)
     setError(null)
     setMode('choose')
+    setSessionFilename(null)
   }
 
   return (
@@ -140,6 +143,12 @@ export default function SessionMonitoring() {
 
       {status === 'done' && result && (
         <div>
+          {sessionFilename && (
+            <div className="card-box" style={{ marginBottom: '1rem', padding: '0.75rem 1rem' }}>
+              <span style={{ color: 'var(--muted)', fontSize: '0.85rem' }}>Session file: </span>
+              <code style={{ fontSize: '0.85rem' }}>{result.filename || sessionFilename}</code>
+            </div>
+          )}
           <ResultsDisplay result={result} sessionId={result.session_id} />
           <div className="actions">
             <button className="btn btn-secondary" onClick={reset}>
