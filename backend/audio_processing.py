@@ -18,18 +18,15 @@ logger = logging.getLogger("audio_proctor")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
 CONFIDENCE_THRESHOLD = 35
-
-
-
-
-
 # 0-100 weighted confidence score threshold
 MIN_SEGMENT_DURATION = 0.5    # seconds
 WINDOW_SEC = 2.0              # fast mode: window size in seconds
 WINDOW_STEP = 2.0             # fast mode: no overlap — speaker identity doesn't need it
-RMS_SILENCE_THRESHOLD = 0.0125     # windows below this RMS are silence — skip entirely
+RMS_SILENCE_THRESHOLD = 0.004     # windows below this RMS are silence — skip entirely
 MIN_FLAGGED_DURATION = 3.0    # ignore flagged segments shorter than this (noise bursts)
 CLUSTER_DISTANCE_THRESHOLD = 0.8  # max cosine distance to group flagged windows as same speaker
+AGENT_CONFIDENCE_THRESHOLD = 30   # threshold for matching against agent (Tara) baseline
+CAN_IGNORE_THRESHOLD_SEC = 2.0    # segments <= this duration get can_be_ignored flag
 SR = 16000
 
 FEATURE_WEIGHTS = {
@@ -263,10 +260,74 @@ class AudioProctor:
         return {"embedding": embedding, "features": features}, duration
 
     # -------------------------------------------------------------------------
+    # Agent (Tara) baseline extraction from transcript
+    # -------------------------------------------------------------------------
+
+    def extract_agent_baseline(self, audio_path: str, transcript_json_path: str) -> dict:
+        """Extract agent (Tara) voice baseline from known agent segments in a Retell transcript.
+        Returns profile dict with 'embedding' and 'features' — same structure as extract_baseline_profile()."""
+        import json as _json
+        with open(transcript_json_path, "r", encoding="utf-8") as f:
+            data = _json.load(f)
+
+        transcript = data["call"]["transcript_object"]
+
+        agent_segments = []
+        for entry in transcript:
+            if entry["role"] == "agent" and entry.get("words"):
+                start_sec = entry["words"][0]["start"]
+                end_sec = entry["words"][-1]["end"]
+                duration = end_sec - start_sec
+                if duration >= 0.5:
+                    agent_segments.append((start_sec, end_sec, duration))
+
+        if not agent_segments:
+            raise ValueError("No agent segments found in transcript")
+
+        # Select top 5 longest segments for a robust embedding
+        agent_segments.sort(key=lambda x: x[2], reverse=True)
+        top_segments = agent_segments[:5]
+        logger.info(f"Agent baseline: using {len(top_segments)} segments (longest: {top_segments[0][2]:.1f}s)")
+
+        audio, _ = librosa.load(audio_path, sr=SR, mono=True)
+        audio = audio.astype(np.float32)
+
+        embeddings = []
+        feature_list = []
+        for start_sec, end_sec, _ in top_segments:
+            chunk = audio[int(start_sec * SR):int(end_sec * SR)]
+            if len(chunk) < SR * 0.5:
+                continue
+            try:
+                emb = np.array(self.inference(self._waveform_dict(chunk)))
+                feats = _extract_voice_features(chunk)
+                embeddings.append(emb)
+                feature_list.append(feats)
+            except Exception as e:
+                logger.warning(f"Agent baseline segment {start_sec:.1f}-{end_sec:.1f}s failed: {e}")
+
+        if not embeddings:
+            raise ValueError("Could not extract any agent embeddings")
+
+        avg_embedding = np.mean(embeddings, axis=0)
+        avg_features = {}
+        for key in feature_list[0]:
+            vals = [f[key] for f in feature_list if f[key] is not None]
+            if vals and isinstance(vals[0], np.ndarray):
+                avg_features[key] = np.mean(vals, axis=0)
+            elif vals:
+                avg_features[key] = float(np.mean(vals))
+            else:
+                avg_features[key] = None
+
+        logger.info(f"Agent (Tara) baseline extracted: embedding shape {avg_embedding.shape}")
+        return {"embedding": avg_embedding, "features": avg_features}
+
+    # -------------------------------------------------------------------------
     # FAST mode: windowed embedding comparison (no full diarization)
     # -------------------------------------------------------------------------
 
-    def analyze_session_fast(self, audio_path: str, baseline_profile: dict, speaker_audio_dir: str = None) -> dict:
+    def analyze_session_fast(self, audio_path: str, baseline_profile: dict, speaker_audio_dir: str = None, agent_baseline: dict = None) -> dict:
         """
         Fast analysis: slide a window over the audio, extract embedding and acoustic features
         per window, compute weighted confidence score vs baseline. Flagged windows are clustered
@@ -288,6 +349,7 @@ class AudioProctor:
         window_scores: list[float] = []   # confidence 0-100
         window_embs: list[np.ndarray] = []
         window_breakdowns: list[list[dict]] = []
+        silent_windows: list[tuple[float, float]] = []
 
         t_emb = time.time()
         step = 0
@@ -304,6 +366,9 @@ class AudioProctor:
             rms = float(np.sqrt(np.mean(chunk ** 2)))
             if rms < RMS_SILENCE_THRESHOLD:
                 logger.debug(f"Skipping silent window at {start_s/SR:.1f}s (RMS={rms:.4f})")
+                t_start_sec = start_s / SR
+                t_end_sec = min(end_s, total_samples) / SR
+                silent_windows.append((t_start_sec, t_end_sec, rms))
                 step += 1
                 continue
 
@@ -443,10 +508,42 @@ class AudioProctor:
                 ],
             })
 
+        # Background / silence segments
+        if silent_windows:
+            bg_times = [(s, e) for s, e, _ in silent_windows]
+            bg_segments = _merge_windows(bg_times)
+            bg_total = sum(e - s for s, e in bg_segments)
+            if bg_total > 0:
+                # Compute average RMS for each merged segment
+                bg_seg_list = []
+                for i, (seg_s, seg_e) in enumerate(bg_segments):
+                    rms_vals = [r for ws, we, r in silent_windows if ws >= seg_s - 0.01 and we <= seg_e + 0.01]
+                    avg_rms = float(np.mean(rms_vals)) if rms_vals else 0.0
+                    bg_seg_list.append({
+                        "start": round(seg_s, 3),
+                        "end": round(seg_e, 3),
+                        "confidence_score": 0.0,
+                        "similarity_score": 0.0,
+                        "feature_breakdown": [],
+                        "index": i,
+                        "rms": round(avg_rms, 6),
+                    })
+                speakers.append({
+                    "label": "background",
+                    "is_baseline_match": False,
+                    "confidence_score": 0.0,
+                    "similarity_score": 0.0,
+                    "feature_breakdown": [],
+                    "total_speaking_seconds": round(bg_total, 2),
+                    "segments": bg_seg_list,
+                    "is_background": True,
+                })
+                logger.info(f"Background/silence: {len(bg_segments)} segments, {bg_total:.1f}s total")
+
         # Flagged segments
         flagged_segments = []
         for speaker_info in speakers:
-            if not speaker_info["is_baseline_match"]:
+            if not speaker_info["is_baseline_match"] and not speaker_info.get("is_background"):
                 for seg in speaker_info["segments"]:
                     flagged_segments.append({
                         "start": seg["start"],
@@ -475,7 +572,119 @@ class AudioProctor:
                     self.save_segment_audio(audio, seg, seg_path)
                     segment_audio_paths[label][seg["index"]] = seg_path
 
-        logger.info(f"Fast analysis total: {time.time()-t_start:.1f}s | {total_speakers} speakers | {len(flagged_segments)} flagged segments")
+        # Agent (Tara) voice detection: segment-level voting
+        agent_baseline_available = agent_baseline is not None
+        if agent_baseline and speaker_audio_dir:
+            agent_emb = agent_baseline["embedding"]
+            agent_feats = agent_baseline["features"]
+            for sp in speakers:
+                if sp["is_baseline_match"]:
+                    continue
+                label = sp["label"]
+                sp["is_agent_match"] = False
+                sp["agent_confidence_score"] = 0.0
+                sp["agent_match_ratio"] = 0.0
+
+                # Compare each segment individually against Tara baseline
+                seg_paths = segment_audio_paths.get(label, {})
+                if not seg_paths:
+                    continue
+                matched_segs = 0
+                total_segs = len(sp["segments"])
+                confidence_sum = 0.0
+                for seg in sp["segments"]:
+                    seg_wav = seg_paths.get(seg["index"])
+                    if not seg_wav or not Path(seg_wav).exists():
+                        continue
+                    try:
+                        seg_audio, _ = librosa.load(seg_wav, sr=SR, mono=True)
+                        seg_audio = seg_audio.astype(np.float32)
+                        if len(seg_audio) < SR * 0.3:
+                            continue
+                        seg_emb = np.array(self.inference(self._waveform_dict(seg_audio)))
+                        seg_feats = _extract_voice_features(seg_audio)
+                        feature_sims = _compare_features(agent_feats, seg_feats, agent_emb, seg_emb)
+                        confidence, _ = _compute_confidence_score(feature_sims)
+                        confidence_sum += confidence
+                        if confidence >= AGENT_CONFIDENCE_THRESHOLD:
+                            matched_segs += 1
+                    except Exception:
+                        pass
+
+                if total_segs == 0:
+                    continue
+                match_ratio = matched_segs / total_segs
+                avg_confidence = confidence_sum / total_segs if total_segs > 0 else 0.0
+                sp["agent_confidence_score"] = round(avg_confidence, 2)
+                sp["agent_match_ratio"] = round(match_ratio, 4)
+                logger.info(f"Agent check {label}: {matched_segs}/{total_segs} segments matched ({match_ratio:.0%}), avg confidence: {avg_confidence:.1f}")
+
+                # Majority of segments must match Tara
+                if match_ratio > 0.51:
+                    old_label = label
+                    sp["is_agent_match"] = True
+                    sp["label"] = "tara"
+                    logger.info(f"Agent detection: {old_label} -> tara")
+                    for fs in flagged_segments:
+                        if fs["speaker"] == old_label:
+                            fs["speaker"] = "tara"
+                            fs["reason"] = "Agent (Tara) voice detected"
+                    # Rename audio files
+                    if old_label in speaker_audio_paths:
+                        old_path = Path(speaker_audio_paths[old_label])
+                        new_path = old_path.parent / "tara.wav"
+                        if old_path.exists():
+                            old_path.rename(new_path)
+                        speaker_audio_paths["tara"] = str(new_path)
+                        del speaker_audio_paths[old_label]
+                    if old_label in segment_audio_paths:
+                        renamed_segs = {}
+                        for seg_idx, seg_path in segment_audio_paths[old_label].items():
+                            old_seg = Path(seg_path)
+                            new_seg = old_seg.parent / f"tara_seg_{seg_idx}.wav"
+                            if old_seg.exists():
+                                old_seg.rename(new_seg)
+                            renamed_segs[seg_idx] = str(new_seg)
+                        segment_audio_paths["tara"] = renamed_segs
+                        del segment_audio_paths[old_label]
+
+            # Merge all tara-matched speakers into one
+            tara_speakers = [sp for sp in speakers if sp.get("is_agent_match")]
+            if len(tara_speakers) > 1:
+                primary = tara_speakers[0]
+                for extra in tara_speakers[1:]:
+                    primary["segments"].extend(extra["segments"])
+                    primary["total_speaking_seconds"] = round(
+                        primary["total_speaking_seconds"] + extra["total_speaking_seconds"], 2
+                    )
+                    speakers.remove(extra)
+                primary["segments"].sort(key=lambda s: s["start"])
+                for i, seg in enumerate(primary["segments"]):
+                    seg["index"] = i
+                if speaker_audio_dir and "tara" in speaker_audio_paths:
+                    tara_path = str(Path(speaker_audio_dir) / "tara.wav")
+                    self.save_speaker_audio(audio, primary["segments"], tara_path)
+                    speaker_audio_paths["tara"] = tara_path
+                    segment_audio_paths["tara"] = {}
+                    for seg in primary["segments"]:
+                        seg_path = str(Path(speaker_audio_dir) / f"tara_seg_{seg['index']}.wav")
+                        self.save_segment_audio(audio, seg, seg_path)
+                        segment_audio_paths["tara"][seg["index"]] = seg_path
+                primary["label"] = "tara"
+                logger.info(f"Merged {len(tara_speakers)} tara clusters into one ({primary['total_speaking_seconds']}s)")
+
+        # Add can_be_ignored flag to non-baseline segments
+        for sp in speakers:
+            if sp["is_baseline_match"]:
+                continue
+            for seg in sp["segments"]:
+                seg["can_be_ignored"] = (seg["end"] - seg["start"]) <= CAN_IGNORE_THRESHOLD_SEC
+        for fs in flagged_segments:
+            fs["can_be_ignored"] = (fs["end"] - fs["start"]) <= CAN_IGNORE_THRESHOLD_SEC
+
+        total_speakers = len(speakers)
+        processing_time = round(time.time() - t_start, 2)
+        logger.info(f"Fast analysis total: {processing_time:.1f}s | {total_speakers} speakers | {len(flagged_segments)} flagged segments")
 
         return {
             "session_id": str(uuid.uuid4()),
@@ -487,13 +696,15 @@ class AudioProctor:
             "flagged_segments": flagged_segments,
             "speaker_audio_paths": speaker_audio_paths,
             "segment_audio_paths": segment_audio_paths,
+            "agent_baseline_available": agent_baseline_available,
+            "processing_time_seconds": processing_time,
         }
 
     # -------------------------------------------------------------------------
     # FULL mode: pyannote diarization (accurate but slow on CPU)
     # -------------------------------------------------------------------------
 
-    def analyze_session_full(self, audio_path: str, baseline_profile: dict, speaker_audio_dir: str = None) -> dict:
+    def analyze_session_full(self, audio_path: str, baseline_profile: dict, speaker_audio_dir: str = None, agent_baseline: dict = None) -> dict:
         """
         Full diarization using pyannote/speaker-diarization-3.1.
         More accurate but slow on CPU (~15-30 min for 25-min audio without GPU).
@@ -611,7 +822,115 @@ class AudioProctor:
                     self.save_segment_audio(audio, seg, seg_path)
                     segment_audio_paths[label][seg["index"]] = seg_path
 
-        logger.info(f"Full analysis total: {time.time()-t_start:.1f}s")
+        # Agent (Tara) voice detection: segment-level voting
+        agent_baseline_available = agent_baseline is not None
+        if agent_baseline and speaker_audio_dir:
+            agent_emb = agent_baseline["embedding"]
+            agent_feats = agent_baseline["features"]
+            for sp in speakers:
+                if sp["is_baseline_match"]:
+                    continue
+                label = sp["label"]
+                sp["is_agent_match"] = False
+                sp["agent_confidence_score"] = 0.0
+                sp["agent_match_ratio"] = 0.0
+
+                seg_paths = segment_audio_paths.get(label, {})
+                if not seg_paths:
+                    continue
+                matched_segs = 0
+                total_segs = len(sp["segments"])
+                confidence_sum = 0.0
+                for seg in sp["segments"]:
+                    seg_wav = seg_paths.get(seg["index"])
+                    if not seg_wav or not Path(seg_wav).exists():
+                        continue
+                    try:
+                        seg_audio, _ = librosa.load(seg_wav, sr=SR, mono=True)
+                        seg_audio = seg_audio.astype(np.float32)
+                        if len(seg_audio) < SR * 0.3:
+                            continue
+                        seg_emb = np.array(self.inference(self._waveform_dict(seg_audio)))
+                        seg_feats = _extract_voice_features(seg_audio)
+                        feature_sims = _compare_features(agent_feats, seg_feats, agent_emb, seg_emb)
+                        confidence, _ = _compute_confidence_score(feature_sims)
+                        confidence_sum += confidence
+                        if confidence >= AGENT_CONFIDENCE_THRESHOLD:
+                            matched_segs += 1
+                    except Exception:
+                        pass
+
+                if total_segs == 0:
+                    continue
+                match_ratio = matched_segs / total_segs
+                avg_confidence = confidence_sum / total_segs if total_segs > 0 else 0.0
+                sp["agent_confidence_score"] = round(avg_confidence, 2)
+                sp["agent_match_ratio"] = round(match_ratio, 4)
+                logger.info(f"Agent check {label}: {matched_segs}/{total_segs} segments matched ({match_ratio:.0%}), avg confidence: {avg_confidence:.1f}")
+
+                if match_ratio > 0.51:
+                    old_label = label
+                    sp["is_agent_match"] = True
+                    sp["label"] = "tara"
+                    logger.info(f"Agent detection: {old_label} -> tara")
+                    for fs in flagged_segments:
+                        if fs["speaker"] == old_label:
+                            fs["speaker"] = "tara"
+                            fs["reason"] = "Agent (Tara) voice detected"
+                    if old_label in speaker_audio_paths:
+                        old_path = Path(speaker_audio_paths[old_label])
+                        new_path = old_path.parent / "tara.wav"
+                        if old_path.exists():
+                            old_path.rename(new_path)
+                        speaker_audio_paths["tara"] = str(new_path)
+                        del speaker_audio_paths[old_label]
+                    if old_label in segment_audio_paths:
+                        renamed_segs = {}
+                        for seg_idx, seg_path in segment_audio_paths[old_label].items():
+                            old_seg = Path(seg_path)
+                            new_seg = old_seg.parent / f"tara_seg_{seg_idx}.wav"
+                            if old_seg.exists():
+                                old_seg.rename(new_seg)
+                            renamed_segs[seg_idx] = str(new_seg)
+                        segment_audio_paths["tara"] = renamed_segs
+                        del segment_audio_paths[old_label]
+
+            # Merge all tara-matched speakers into one
+            tara_speakers = [sp for sp in speakers if sp.get("is_agent_match")]
+            if len(tara_speakers) > 1:
+                primary = tara_speakers[0]
+                for extra in tara_speakers[1:]:
+                    primary["segments"].extend(extra["segments"])
+                    primary["total_speaking_seconds"] = round(
+                        primary["total_speaking_seconds"] + extra["total_speaking_seconds"], 2
+                    )
+                    speakers.remove(extra)
+                primary["segments"].sort(key=lambda s: s["start"])
+                for i, seg in enumerate(primary["segments"]):
+                    seg["index"] = i
+                if speaker_audio_dir and "tara" in speaker_audio_paths:
+                    tara_path = str(Path(speaker_audio_dir) / "tara.wav")
+                    self.save_speaker_audio(audio, primary["segments"], tara_path)
+                    speaker_audio_paths["tara"] = tara_path
+                    segment_audio_paths["tara"] = {}
+                    for seg in primary["segments"]:
+                        seg_path = str(Path(speaker_audio_dir) / f"tara_seg_{seg['index']}.wav")
+                        self.save_segment_audio(audio, seg, seg_path)
+                        segment_audio_paths["tara"][seg["index"]] = seg_path
+                primary["label"] = "tara"
+                logger.info(f"Merged {len(tara_speakers)} tara clusters into one ({primary['total_speaking_seconds']}s)")
+
+        # Add can_be_ignored flag
+        for sp in speakers:
+            if sp["is_baseline_match"]:
+                continue
+            for seg in sp["segments"]:
+                seg["can_be_ignored"] = (seg["end"] - seg["start"]) <= CAN_IGNORE_THRESHOLD_SEC
+        for fs in flagged_segments:
+            fs["can_be_ignored"] = (fs["end"] - fs["start"]) <= CAN_IGNORE_THRESHOLD_SEC
+
+        processing_time = round(time.time() - t_start, 2)
+        logger.info(f"Full analysis total: {processing_time:.1f}s")
 
         return {
             "session_id": str(uuid.uuid4()),
@@ -623,6 +942,8 @@ class AudioProctor:
             "flagged_segments": flagged_segments,
             "speaker_audio_paths": speaker_audio_paths,
             "segment_audio_paths": segment_audio_paths,
+            "agent_baseline_available": agent_baseline_available,
+            "processing_time_seconds": processing_time,
         }
 
     def _empty_result(self, duration: float) -> dict:

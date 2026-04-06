@@ -2,7 +2,7 @@ import { useState, useRef } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import AudioRecorder from '../components/AudioRecorder'
 import ResultsDisplay from '../components/ResultsDisplay'
-import { uploadSession } from '../api/client'
+import { uploadSession, uploadSessionWithAgent } from '../api/client'
 
 export default function SessionMonitoring() {
   const location = useLocation()
@@ -14,7 +14,10 @@ export default function SessionMonitoring() {
   const [error, setError] = useState(null)
   const [result, setResult] = useState(null)
   const [sessionFilename, setSessionFilename] = useState(null)
+  const [transcriptFile, setTranscriptFile] = useState(null)
+  const [removeAgent, setRemoveAgent] = useState(false)
   const fileInputRef = useRef(null)
+  const transcriptInputRef = useRef(null)
 
   if (!profileId) {
     return (
@@ -34,7 +37,12 @@ export default function SessionMonitoring() {
     setError(null)
     setSessionFilename(audioBlob instanceof File ? audioBlob.name : 'recorded-session.webm')
     try {
-      const data = await uploadSession(profileId, audioBlob)
+      let data
+      if (transcriptFile) {
+        data = await uploadSessionWithAgent(profileId, audioBlob, transcriptFile, 'fast', removeAgent)
+      } else {
+        data = await uploadSession(profileId, audioBlob)
+      }
       setResult(data)
       setStatus('done')
     } catch (err) {
@@ -48,12 +56,19 @@ export default function SessionMonitoring() {
     if (file) analyze(file)
   }
 
+  function handleTranscriptUpload(e) {
+    const file = e.target.files[0]
+    if (file) setTranscriptFile(file)
+  }
+
   function reset() {
     setStatus('idle')
     setResult(null)
     setError(null)
     setMode('choose')
     setSessionFilename(null)
+    setTranscriptFile(null)
+    setRemoveAgent(false)
   }
 
   return (
@@ -72,6 +87,56 @@ export default function SessionMonitoring() {
           <p className="profile-id">
             Using profile: <code>{profileId}</code>
           </p>
+
+          {/* Transcript upload (optional) */}
+          <div className="transcript-upload">
+            <div className="transcript-header">
+              <span className="transcript-label">Agent Transcript (optional)</span>
+              {transcriptFile && (
+                <span className="transcript-file-name">{transcriptFile.name}</span>
+              )}
+            </div>
+            <p style={{ color: 'var(--text-muted)', fontSize: '0.85rem', margin: '0.25rem 0 0.75rem' }}>
+              Upload a Retell AI transcript JSON to enable agent (Tara) voice detection.
+            </p>
+            <input
+              ref={transcriptInputRef}
+              type="file"
+              accept=".json"
+              style={{ display: 'none' }}
+              onChange={handleTranscriptUpload}
+            />
+            <button
+              className={`btn ${transcriptFile ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={() => transcriptInputRef.current.click()}
+              style={{ marginBottom: '1.25rem' }}
+            >
+              {transcriptFile ? 'Change Transcript' : 'Upload Transcript JSON'}
+            </button>
+            {transcriptFile && (
+              <button
+                className="btn btn-ghost"
+                onClick={() => setTranscriptFile(null)}
+                style={{ marginBottom: '1.25rem', marginLeft: '0.5rem' }}
+              >
+                Remove
+              </button>
+            )}
+            {transcriptFile && (
+              <label className="checkbox-label" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={removeAgent}
+                  onChange={(e) => setRemoveAgent(e.target.checked)}
+                  style={{ accentColor: '#b04ff7', width: '16px', height: '16px' }}
+                />
+                <span>Remove agent voice before analysis</span>
+                <span style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>
+                  (cuts out agent audio, maps timestamps back to original)
+                </span>
+              </label>
+            )}
+          </div>
 
           {mode === 'choose' && (
             <div className="mode-choice">
@@ -124,7 +189,7 @@ export default function SessionMonitoring() {
         <div className="card-box">
           <div className="loading">
             <div className="spinner" />
-            <p>Analyzing session audio...</p>
+            <p>Analyzing session audio{transcriptFile ? (removeAgent ? ' (removing agent + detecting Tara)' : ' with agent detection') : ''}...</p>
             <p className="hint">This may take a few minutes for long recordings.</p>
           </div>
         </div>

@@ -2,6 +2,7 @@ from typing import Optional
 
 # In-memory store for baseline profiles and session results
 _profiles: dict[str, dict] = {}
+_agent_profiles: dict[str, dict] = {}
 _results: dict[str, dict] = {}
 # Maps session_id -> { speaker_label -> wav_file_path }
 _speaker_audio: dict[str, dict[str, str]] = {}
@@ -15,6 +16,14 @@ def save_profile(profile_id: str, profile: dict) -> None:
 
 def get_profile(profile_id: str) -> Optional[dict]:
     return _profiles.get(profile_id)
+
+
+def save_agent_profile(profile_id: str, profile: dict) -> None:
+    _agent_profiles[profile_id] = profile
+
+
+def get_agent_profile(profile_id: str) -> Optional[dict]:
+    return _agent_profiles.get(profile_id)
 
 
 def save_result(session_id: str, result: dict) -> None:
