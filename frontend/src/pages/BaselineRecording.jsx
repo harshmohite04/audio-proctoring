@@ -8,6 +8,7 @@ export default function BaselineRecording() {
   const [status, setStatus] = useState('idle') // idle | uploading | done | error
   const [error, setError] = useState(null)
   const [profileId, setProfileId] = useState(null)
+  const [filename, setFilename] = useState(null)
   const fileInputRef = useRef(null)
   const navigate = useNavigate()
 
@@ -17,6 +18,7 @@ export default function BaselineRecording() {
     try {
       const data = await uploadBaseline(blob)
       setProfileId(data.profile_id)
+      setFilename(data.filename || (blob instanceof File ? blob.name : 'recorded-baseline.webm'))
       setStatus('done')
     } catch (err) {
       setError(err.message)
@@ -33,6 +35,7 @@ export default function BaselineRecording() {
     setStatus('idle')
     setError(null)
     setMode('choose')
+    setFilename(null)
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
@@ -118,6 +121,7 @@ export default function BaselineRecording() {
         {status === 'done' && (
           <div className="success-box">
             <p>Baseline captured successfully!</p>
+            {filename && <p className="profile-id">File: <code>{filename}</code></p>}
             <p className="profile-id">Profile ID: <code>{profileId}</code></p>
             <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
               <button className="btn btn-primary" onClick={() => navigate('/session', { state: { profileId } })}>
