@@ -1,0 +1,10 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(uvicorn main:app --reload)",
+      "Bash(pip install:*)",
+      "Bash(pip show:*)",
+      "Bash(nvidia-smi)"
+    ]
+  }
+}

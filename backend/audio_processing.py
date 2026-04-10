@@ -1,6 +1,8 @@
 import uuid
 import logging
 import time
+import sys
+import types
 import numpy as np
 import librosa
 import soundfile as sf
@@ -10,6 +12,12 @@ from pathlib import Path
 from scipy.spatial.distance import cdist
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.signal import find_peaks
+
+# Prevent speechbrain lazy-import crash: k2 is not available on Windows
+# but speechbrain 1.x registers a lazy module that fails when pytorch_lightning
+# introspects sys.modules via inspect.stack().
+if "k2" not in sys.modules:
+    sys.modules["k2"] = types.ModuleType("k2")
 
 from pyannote.audio import Pipeline, Inference, Model
 from pyannote.core import Segment
@@ -572,6 +580,73 @@ class AudioProctor:
                     self.save_segment_audio(audio, seg, seg_path)
                     segment_audio_paths[label][seg["index"]] = seg_path
 
+        # Merge unknown speakers: use largest unknown as reference, merge matching ones
+        unknown_speakers = [sp for sp in speakers if not sp["is_baseline_match"] and not sp.get("is_background")]
+        if len(unknown_speakers) >= 2 and speaker_audio_dir:
+            unknown_speakers.sort(key=lambda s: s["total_speaking_seconds"], reverse=True)
+            ref_sp = unknown_speakers[0]
+            ref_label = ref_sp["label"]
+
+            ref_wav_path = speaker_audio_paths.get(ref_label)
+            if ref_wav_path and Path(ref_wav_path).exists():
+                ref_audio_data, _ = librosa.load(ref_wav_path, sr=SR, mono=True)
+                ref_emb = np.array(self.inference(self._waveform_dict(ref_audio_data)))
+                ref_feats = _extract_voice_features(ref_audio_data)
+
+                to_merge = []
+                for other_sp in unknown_speakers[1:]:
+                    other_label = other_sp["label"]
+                    other_wav_path = speaker_audio_paths.get(other_label)
+                    if not other_wav_path or not Path(other_wav_path).exists():
+                        continue
+                    other_audio_data, _ = librosa.load(other_wav_path, sr=SR, mono=True)
+                    other_emb = np.array(self.inference(self._waveform_dict(other_audio_data)))
+                    other_feats = _extract_voice_features(other_audio_data)
+
+                    feature_sims = _compare_features(ref_feats, other_feats, ref_emb, other_emb)
+                    confidence, _ = _compute_confidence_score(feature_sims)
+                    logger.info(f"Unknown merge check: {other_label} vs {ref_label} → confidence {confidence:.1f}%")
+
+                    if confidence >= CONFIDENCE_THRESHOLD:
+                        to_merge.append(other_sp)
+                        logger.info(f"Merging {other_label} into {ref_label} (confidence: {confidence:.1f}%)")
+
+                for merged_sp in to_merge:
+                    old_label = merged_sp["label"]
+                    ref_sp["segments"].extend(merged_sp["segments"])
+                    ref_sp["total_speaking_seconds"] = round(
+                        ref_sp["total_speaking_seconds"] + merged_sp["total_speaking_seconds"], 2
+                    )
+                    speakers.remove(merged_sp)
+
+                    for fs in flagged_segments:
+                        if fs["speaker"] == old_label:
+                            fs["speaker"] = ref_label
+
+                    old_wav = Path(speaker_audio_paths.get(old_label, ""))
+                    if old_wav.exists():
+                        old_wav.unlink()
+                    for seg_idx, seg_path in segment_audio_paths.get(old_label, {}).items():
+                        old_seg = Path(seg_path)
+                        if old_seg.exists():
+                            old_seg.unlink()
+                    speaker_audio_paths.pop(old_label, None)
+                    segment_audio_paths.pop(old_label, None)
+
+                if to_merge:
+                    ref_sp["segments"].sort(key=lambda s: s["start"])
+                    for i, seg in enumerate(ref_sp["segments"]):
+                        seg["index"] = i
+                    ref_out = str(Path(speaker_audio_dir) / f"{ref_label}.wav")
+                    self.save_speaker_audio(audio, ref_sp["segments"], ref_out)
+                    speaker_audio_paths[ref_label] = ref_out
+                    segment_audio_paths[ref_label] = {}
+                    for seg in ref_sp["segments"]:
+                        seg_path = str(Path(speaker_audio_dir) / f"{ref_label}_seg_{seg['index']}.wav")
+                        self.save_segment_audio(audio, seg, seg_path)
+                        segment_audio_paths[ref_label][seg["index"]] = seg_path
+                    logger.info(f"Merged {len(to_merge)} unknown speaker(s) into {ref_label} ({ref_sp['total_speaking_seconds']}s total)")
+
         # Agent (Tara) voice detection: segment-level voting
         agent_baseline_available = agent_baseline is not None
         if agent_baseline and speaker_audio_dir:
@@ -821,6 +896,71 @@ class AudioProctor:
                     seg_path = str(Path(speaker_audio_dir) / f"{label}_seg_{seg['index']}.wav")
                     self.save_segment_audio(audio, seg, seg_path)
                     segment_audio_paths[label][seg["index"]] = seg_path
+
+        # Merge unknown speakers: use largest unknown as reference, merge matching ones
+        unknown_speakers_full = [sp for sp in speakers if not sp["is_baseline_match"]]
+        if len(unknown_speakers_full) >= 2:
+            unknown_speakers_full.sort(key=lambda s: s["total_speaking_seconds"], reverse=True)
+            ref_sp = unknown_speakers_full[0]
+            ref_label = ref_sp["label"]
+
+            ref_emb = speaker_embeddings.get(ref_label)
+            ref_feats = speaker_features.get(ref_label, {})
+
+            if ref_emb is not None:
+                to_merge = []
+                for other_sp in unknown_speakers_full[1:]:
+                    other_label = other_sp["label"]
+                    other_emb = speaker_embeddings.get(other_label)
+                    other_feats = speaker_features.get(other_label, {})
+                    if other_emb is None:
+                        continue
+
+                    feature_sims = _compare_features(ref_feats, other_feats, ref_emb, other_emb)
+                    confidence, _ = _compute_confidence_score(feature_sims)
+                    logger.info(f"Unknown merge check: {other_label} vs {ref_label} → confidence {confidence:.1f}%")
+
+                    if confidence >= CONFIDENCE_THRESHOLD:
+                        to_merge.append(other_sp)
+                        logger.info(f"Merging {other_label} into {ref_label} (confidence: {confidence:.1f}%)")
+
+                for merged_sp in to_merge:
+                    old_label = merged_sp["label"]
+                    ref_sp["segments"].extend(merged_sp["segments"])
+                    ref_sp["total_speaking_seconds"] = round(
+                        ref_sp["total_speaking_seconds"] + merged_sp["total_speaking_seconds"], 2
+                    )
+                    speakers.remove(merged_sp)
+
+                    for fs in flagged_segments:
+                        if fs["speaker"] == old_label:
+                            fs["speaker"] = ref_label
+
+                    if speaker_audio_dir:
+                        old_wav = Path(speaker_audio_paths.get(old_label, ""))
+                        if old_wav.exists():
+                            old_wav.unlink()
+                        for seg_idx, seg_path in segment_audio_paths.get(old_label, {}).items():
+                            old_seg = Path(seg_path)
+                            if old_seg.exists():
+                                old_seg.unlink()
+                    speaker_audio_paths.pop(old_label, None)
+                    segment_audio_paths.pop(old_label, None)
+
+                if to_merge:
+                    ref_sp["segments"].sort(key=lambda s: s["start"])
+                    for i, seg in enumerate(ref_sp["segments"]):
+                        seg["index"] = i
+                    if speaker_audio_dir:
+                        ref_out = str(Path(speaker_audio_dir) / f"{ref_label}.wav")
+                        self.save_speaker_audio(audio, ref_sp["segments"], ref_out)
+                        speaker_audio_paths[ref_label] = ref_out
+                        segment_audio_paths[ref_label] = {}
+                        for seg in ref_sp["segments"]:
+                            seg_path = str(Path(speaker_audio_dir) / f"{ref_label}_seg_{seg['index']}.wav")
+                            self.save_segment_audio(audio, seg, seg_path)
+                            segment_audio_paths[ref_label][seg["index"]] = seg_path
+                    logger.info(f"Merged {len(to_merge)} unknown speaker(s) into {ref_label} ({ref_sp['total_speaking_seconds']}s total)")
 
         # Agent (Tara) voice detection: segment-level voting
         agent_baseline_available = agent_baseline is not None

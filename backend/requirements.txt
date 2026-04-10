@@ -1,13 +1,16 @@
 fastapi==0.115.0
 uvicorn[standard]==0.30.0
 python-multipart==0.0.9
-pyannote.audio==3.4.0
-huggingface_hub==0.23.5
-torch==2.4.1
-torchaudio==2.4.1
+# Install torch with CUDA: pip install torch==2.2.0 torchaudio==2.2.0 --index-url https://download.pytorch.org/whl/cu121
+torch==2.2.0
+torchaudio==2.2.0
+pyannote.audio==3.3.2
+speechbrain==1.0.0
+huggingface_hub>=1.5.0
+transformers>=4.40.0
 librosa==0.10.2
 soundfile==0.12.1
-numpy>=1.24.0
+numpy>=1.24.0,<2.0.0
 scipy>=1.11.0
 python-dotenv==1.0.0
 noisereduce>=3.0.0
